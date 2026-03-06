@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>崩し · 作り</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Noto+Serif+JP:wght@300;400&display=swap');
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  background:#03030b;
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  min-height:100vh; font-family:'Share Tech Mono',monospace;
+  user-select:none; -webkit-user-select:none; overflow:hidden;
+}
+#game-wrap { position:relative; display:inline-block; }
+canvas { display:block; }
+#reset-wrap {
+  position:absolute; top:0; left:0; right:0; bottom:0;
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  pointer-events:none; opacity:0; transition:opacity 0.4s; padding-top:100px;
+}
+#reset-wrap.visible { pointer-events:auto; opacity:1; }
+#reset-btn {
+  font-family:'Share Tech Mono',monospace; font-size:11px;
+  letter-spacing:5px; text-transform:uppercase;
+  color:#22224a; background:#070718; border:1px solid #141430;
+  padding:12px 38px; cursor:pointer; outline:none;
+  transition:color .2s,border-color .2s,background .2s;
+}
+#reset-btn:hover  { color:#8899cc; border-color:#2a2a60; background:#0c0c28; }
+#reset-btn:active { color:#fff; border-color:#4455aa; }
+
+#controls {
+  display:flex; align-items:center; justify-content:space-between;
+  width:900px; padding:9px 20px 5px;
+}
+.sg { display:flex; align-items:center; gap:9px; }
+.sl { font-size:9px; letter-spacing:2px; text-transform:uppercase; white-space:nowrap; }
+.sl.b { color:#192848; } .sl.r { color:#481218; }
+input[type=range] {
+  -webkit-appearance:none; appearance:none;
+  width:108px; height:3px; border-radius:0; outline:none; cursor:pointer;
+}
+input[type=range].bsl { background:linear-gradient(to right,#2a7fff var(--p,50%),#0c0c22 var(--p,50%)); }
+input[type=range].rsl { background:linear-gradient(to right,#cc2234 var(--p,50%),#0c0c22 var(--p,50%)); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:10px; height:10px; border-radius:50%; cursor:pointer; }
+input[type=range].bsl::-webkit-slider-thumb { background:#4499ff; }
+input[type=range].rsl::-webkit-slider-thumb { background:#ee3344; }
+.sv { font-size:9px; width:22px; text-align:right; }
+.sv.b { color:#192848; } .sv.r { color:#481218; }
+#hint { font-size:9px; letter-spacing:2px; color:#0e0e1e; text-transform:uppercase; text-align:center; flex:1; }
+#hint span { color:#181830; }
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="c"></canvas>
+  <div id="reset-wrap"><button id="reset-btn">[ restart ]</button></div>
+</div>
+<div id="controls">
+  <div class="sg">
+    <span class="sl b">自分 stability</span>
+    <input type="range" id="sl-p" class="bsl" min="0" max="100" value="50">
+    <span class="sv b" id="sv-p">50</span>
+  </div>
+  <div id="hint">
+    <span>A / D</span> balance &nbsp;·&nbsp; <span>SPACE</span> fire when charged &nbsp;·&nbsp; <span>R</span> reset
+  </div>
+  <div class="sg">
+    <span class="sl r">崩し stability</span>
+    <input type="range" id="sl-e" class="rsl" min="0" max="100" value="50">
+    <span class="sv r" id="sv-e">50</span>
+  </div>
+</div>
+<script>
+const cv  = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = 900, H = 500;
+cv.width = W; cv.height = H;
+
+// ── Sliders ────────────────────────────────────────────────────
+const slP=document.getElementById('sl-p'), slE=document.getElementById('sl-e');
+const svP=document.getElementById('sv-p'), svE=document.getElementById('sv-e');
+let playerStab=0.50, aiStab=0.50;
+function syncSlider(el,ve,isP){
+  const v=el.value; ve.textContent=v;
+  el.style.setProperty('--p',(v/100*100)+'%');
+  if(isP) playerStab=v/100; else aiStab=v/100;
+}
+slP.addEventListener('input',()=>syncSlider(slP,svP,true));
+slE.addEventListener('input',()=>syncSlider(slE,svE,false));
+syncSlider(slP,svP,true); syncSlider(slE,svE,false);
+
+// ── Constants ──────────────────────────────────────────────────
+const FLOOR     = 445;
+const R         = 28;          // sphere radius
+const SPINE_D   = R * 2.08;   // center-to-center distance along spine
+const PX        = 215;        // player base x (fixed pivot)
+const EX        = 685;        // enemy base x
+
+// Physics — inverted pendulum
+const GRAV_K    = 0.0014;     // gravity destabilisation per radian
+const INPUT_K   = 0.0055;     // angular impulse per frame of held key
+const ANG_DAMP  = 0.944;      // angular velocity damping
+const MAX_AV    = 0.024;      // angular velocity cap (rad/frame)
+
+// Entropy — starts zero, ramps up over RAMP_FRAMES
+const ENT_S     = 0.0020;     // max sway amplitude (at full ramp, playerStab=0)
+const ENT_JOLT  = 0.016;      // rare jolt amplitude
+const JOLT_P    = 0.004;      // jolt probability per frame (at full ramp)
+const RAMP_F    = 60 * 42;    // frames to reach full entropy (~42 seconds)
+
+// Collapse meter
+const SLOUCH_A  = 0.14;       // radians before collapse starts (~8°)
+const FULL_A    = 0.72;       // radians = "fully fallen" reference
+const COLL_MAX_RATE = 0.55;   // collapse per frame at full lean
+const RECV_RATE = 0.06;       // drain per frame when upright
+const MAX_COLL  = 100;
+
+// Charge & fire
+const MAX_CH    = 100;
+const CH_RATE   = 0.38;
+const IMPACT_AV = 0.020;      // angular impulse when projectile hits
+
+// Countdown
+const CD_FRAMES = 185;        // ~3 seconds
+
+// ── State ──────────────────────────────────────────────────────
+function mkStack(hx){
+  return { hx, angle:0, angVel:0, collapse:0, charge:0, flash:0 };
+}
+function mkGame(){
+  return {
+    phase:'countdown', frame:0, cdFrame:0,
+    player: mkStack(PX),
+    enemy:  mkStack(EX),
+    projs:[], impacts:[],
+    keys:{ a:false, d:false, spc:false, spcUsed:false },
+  };
+}
+let G = mkGame();
+const resetWrap = document.getElementById('reset-wrap');
+
+function doReset(){ G=mkGame(); resetWrap.classList.remove('visible'); }
+
+// ── Input ──────────────────────────────────────────────────────
+document.addEventListener('keydown', e=>{
+  if(e.key==='a'||e.key==='A') G.keys.a=true;
+  if(e.key==='d'||e.key==='D') G.keys.d=true;
+  if(e.key===' '){e.preventDefault();if(!G.keys.spc){G.keys.spc=true;G.keys.spcUsed=false;}}
+  if(e.key==='r'||e.key==='R') doReset();
+});
+document.addEventListener('keyup', e=>{
+  if(e.key==='a'||e.key==='A') G.keys.a=false;
+  if(e.key==='d'||e.key==='D') G.keys.d=false;
+  if(e.key===' ') G.keys.spc=false;
+});
+document.getElementById('reset-btn').addEventListener('click', doReset);
+
+// ── Physics helpers ────────────────────────────────────────────
+
+// Sphere positions along the tilted spine
+// pos[0] = base (floor level), pos[1] = middle, pos[2] = top
+function getPos(stack){
+  const p=[];
+  for(let i=0;i<3;i++){
+    p.push({
+      x: stack.hx + Math.sin(stack.angle) * SPINE_D * i,
+      y: FLOOR - R - Math.cos(stack.angle) * SPINE_D * i,
+    });
+  }
+  return p;
+}
+
+// Step the inverted pendulum one frame
+function stepStack(stack, torque){
+  stack.angVel += GRAV_K * stack.angle; // gravity pushes further from upright
+  stack.angVel += torque;
+  stack.angVel *= ANG_DAMP;
+  if(stack.angVel >  MAX_AV) stack.angVel =  MAX_AV;
+  if(stack.angVel < -MAX_AV) stack.angVel = -MAX_AV;
+  stack.angle += stack.angVel;
+}
+
+// Entropy torque — zero at start, ramps up, modulated by stability setting
+function entropy(frame, rampT, stabSetting){
+  const scale = rampT * (1.0 - stabSetting * 0.84);
+  const t = frame * 0.0095;
+  const sway = (Math.sin(t) + Math.sin(t*1.71+0.9)*0.42 + Math.sin(t*0.38+2.0)*0.26)
+               * ENT_S * scale;
+  let jolt = 0;
+  if(Math.random() < JOLT_P * scale * scale) // square so very rare at low rampT
+    jolt = (Math.random()-0.5)*2 * ENT_JOLT * scale;
+  return sway + jolt;
+}
+
+// Collapse meter update
+function updateCollapse(stack){
+  const excess = Math.abs(stack.angle) - SLOUCH_A;
+  if(excess > 0){
+    const norm = Math.min(1, excess / (FULL_A - SLOUCH_A));
+    stack.collapse = Math.min(MAX_COLL, stack.collapse + norm * COLL_MAX_RATE);
+  } else {
+    stack.collapse = Math.max(0, stack.collapse - RECV_RATE);
+  }
+}
+
+// Charge update — charges when upright, drains when slouching
+function updateCharge(stack){
+  const upright = Math.abs(stack.angle) < SLOUCH_A * 1.6;
+  const delta   = upright ? CH_RATE : -CH_RATE * 0.35;
+  stack.charge  = Math.min(MAX_CH, Math.max(0, stack.charge + delta));
+}
+
+// ── AI ─────────────────────────────────────────────────────────
+function tickAI(rampT){
+  const s = G.enemy;
+  // Proportional-derivative correction, strength grows with rampT and aiStab
+  const kp    = (0.018 + aiStab * 0.048) * rampT;
+  const kd    = (0.42  + aiStab * 0.80)  * rampT;
+  const noise = (1 - aiStab) * 0.005 * (Math.random()-0.5) * rampT;
+  const raw   = -s.angle * kp - s.angVel * kd + noise;
+  const corr  = Math.max(-INPUT_K, Math.min(INPUT_K, raw));
+
+  // Enemy stack has its own entropy (inversely proportional to aiStab)
+  const ent   = entropy(G.frame+113, rampT, aiStab * 0.85);
+  stepStack(s, corr + ent);
+
+  if(s.charge >= MAX_CH){
+    launch(s, G.player, false);
+    s.charge=0; s.flash=18;
+  }
+}
+
+// ── Projectiles ────────────────────────────────────────────────
+function launch(fromStack, toStack, isPlayer){
+  const fp=getPos(fromStack), tp=getPos(toStack);
+  const src=fp[1], aim=tp[1];
+  const dx=aim.x-src.x, dy=aim.y-src.y, d=Math.hypot(dx,dy)||1;
+  G.projs.push({ x:src.x, y:src.y, vx:dx/d*10, vy:dy/d*10,
+                 toStack, isPlayer, trail:[], dead:false });
+}
+function tickProjectiles(){
+  for(const p of G.projs){
+    if(p.dead){ if(p.trail.length) p.trail.pop(); continue; }
+    p.trail.unshift({x:p.x, y:p.y});
+    if(p.trail.length>10) p.trail.pop();
+    p.x+=p.vx; p.y+=p.vy;
+    const tp = getPos(p.toStack);
+    for(const sp of tp){
+      if(Math.hypot(p.x-sp.x, p.y-sp.y) < R*1.6){
+        const dir = p.vx>0 ? 1 : -1;
+        p.toStack.angVel += dir * IMPACT_AV;
+        if(p.toStack.angVel> MAX_AV) p.toStack.angVel= MAX_AV;
+        if(p.toStack.angVel<-MAX_AV) p.toStack.angVel=-MAX_AV;
+        G.impacts.push({x:sp.x,y:sp.y,life:20,maxLife:20,isPlayer:p.isPlayer});
+        p.dead=true; break;
+      }
+    }
+    if(p.x<-40||p.x>W+40) p.dead=true;
+  }
+  G.projs   = G.projs.filter(p=>!p.dead||p.trail.length>0);
+  G.impacts = G.impacts.filter(i=>(i.life-- >0));
+}
+
+// ── Update ─────────────────────────────────────────────────────
+function update(){
+  G.frame++;
+
+  // COUNTDOWN: balls settle quietly, no entropy
+  if(G.phase==='countdown'){
+    G.cdFrame++;
+    stepStack(G.player, 0);
+    stepStack(G.enemy,  0);
+    if(G.cdFrame >= CD_FRAMES) G.phase='play';
+    return;
+  }
+
+  if(G.phase==='play'){
+    const rampT = Math.min(1, G.frame / RAMP_F);
+
+    // Player
+    const input = (G.keys.a?-1:0) + (G.keys.d?1:0);
+    const pEnt  = entropy(G.frame, rampT, playerStab);
+    stepStack(G.player, input * INPUT_K + pEnt);
+
+    // AI
+    tickAI(rampT);
+    tickProjectiles();
+
+    updateCollapse(G.player);
+    updateCollapse(G.enemy);
+    updateCharge(G.player);
+    updateCharge(G.enemy);
+
+    // Player fires
+    if(G.keys.spc && !G.keys.spcUsed && G.player.charge>=MAX_CH){
+      launch(G.player, G.enemy, true);
+      G.player.charge=0; G.player.flash=18; G.keys.spcUsed=true;
+    }
+    if(G.player.flash>0) G.player.flash--;
+    if(G.enemy.flash>0)  G.enemy.flash--;
+
+    if(G.player.collapse>=MAX_COLL){ G.phase='lost'; resetWrap.classList.add('visible'); }
+    if(G.enemy.collapse >=MAX_COLL){ G.phase='won';  resetWrap.classList.add('visible'); }
+  }
+}
+
+// ── Colour helpers ─────────────────────────────────────────────
+function lerpCol(r1,g1,b1,r2,g2,b2,t){
+  return '#'+[
+    Math.round(r1+(r2-r1)*t),
+    Math.round(g1+(g2-g1)*t),
+    Math.round(b1+(b2-b1)*t),
+  ].map(v=>Math.max(0,Math.min(255,v)).toString(16).padStart(2,'0')).join('');
+}
+function stackColor(stack, isPlayer){
+  const cf = stack.collapse / MAX_COLL;
+  const [br,bg,bb] = isPlayer ? [42,127,255] : [220,50,68];
+  if(cf < 0.5) return lerpCol(br,bg,bb, 200,160,20, cf*2);
+  return lerpCol(200,160,20, 220,38,52, (cf-0.5)*2);
+}
+
+// ── Rendering ──────────────────────────────────────────────────
+function rBG(){
+  ctx.fillStyle='#03030b'; ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='#07071a'; ctx.lineWidth=0.5;
+  for(let x=0;x<W;x+=44){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<H;y+=44){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  // Divider
+  ctx.strokeStyle='#0b0b22'; ctx.lineWidth=1; ctx.setLineDash([3,14]);
+  ctx.beginPath();ctx.moveTo(W/2,12);ctx.lineTo(W/2,FLOOR-2);ctx.stroke();
+  ctx.setLineDash([]);
+  // Floor line
+  const fg=ctx.createLinearGradient(0,FLOOR,0,FLOOR+4);
+  fg.addColorStop(0,'#141830'); fg.addColorStop(1,'transparent');
+  ctx.fillStyle=fg; ctx.fillRect(0,FLOOR,W,4);
+  ctx.strokeStyle='#141830'; ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(0,FLOOR);ctx.lineTo(W,FLOOR);ctx.stroke();
+}
+
+// Ghost: faint outline of perfect upright posture
+function rGhost(hx, isPlayer){
+  const alpha = isPlayer ? '#0a1525' : '#250a0e';
+  for(let i=0;i<3;i++){
+    const y = FLOOR - R - i * SPINE_D;
+    ctx.strokeStyle = alpha; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(hx, y, R, 0, Math.PI*2); ctx.stroke();
+  }
+  // Centre axis
+  ctx.strokeStyle = isPlayer ? '#080e1e' : '#1e0809';
+  ctx.lineWidth=0.6; ctx.setLineDash([2,8]);
+  ctx.beginPath(); ctx.moveTo(hx,FLOOR); ctx.lineTo(hx,FLOOR-R*7.5); ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function rStack(stack, isPlayer){
+  const pos = getPos(stack);
+  const col  = stackColor(stack, isPlayer);
+  const cf   = stack.collapse / MAX_COLL;
+
+  rGhost(stack.hx, isPlayer);
+
+  // ── Spine connecting line (the key visual: they are ONE unit) ──
+  ctx.save();
+  // Outer glow spine
+  ctx.strokeStyle = col + '18';
+  ctx.lineWidth   = R * 2.6;
+  ctx.lineCap     = 'round';
+  ctx.beginPath();
+  ctx.moveTo(pos[0].x, pos[0].y);
+  ctx.lineTo(pos[2].x, pos[2].y);
+  ctx.stroke();
+  // Inner spine
+  ctx.strokeStyle = col + '2e';
+  ctx.lineWidth   = R * 1.5;
+  ctx.beginPath();
+  ctx.moveTo(pos[0].x, pos[0].y);
+  ctx.lineTo(pos[2].x, pos[2].y);
+  ctx.stroke();
+  ctx.restore();
+
+  // ── Spheres on top of spine ──
+  pos.forEach((p, i) => {
+    ctx.save();
+    // Subtle selection ring on middle sphere (natural "centre of mass" for player)
+    if(isPlayer && i===1){
+      const aura = ctx.createRadialGradient(p.x,p.y,R*.5,p.x,p.y,R*2.4);
+      aura.addColorStop(0,col+'14'); aura.addColorStop(1,'transparent');
+      ctx.fillStyle=aura;
+      ctx.beginPath(); ctx.arc(p.x,p.y,R*2.4,0,Math.PI*2); ctx.fill();
+    }
+    // Body
+    const bg = ctx.createRadialGradient(p.x-R*.3,p.y-R*.3,R*.05, p.x,p.y,R);
+    bg.addColorStop(0, col+'f0');
+    bg.addColorStop(0.65, col+'90');
+    bg.addColorStop(1,    col+'20');
+    ctx.fillStyle=bg;
+    ctx.beginPath(); ctx.arc(p.x,p.y,R,0,Math.PI*2); ctx.fill();
+    // Specular
+    ctx.fillStyle='rgba(255,255,255,0.07)';
+    ctx.beginPath(); ctx.arc(p.x-R*.27,p.y-R*.27,R*.36,0,Math.PI*2); ctx.fill();
+    // Rim
+    ctx.strokeStyle = col+'28'; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.arc(p.x,p.y,R,0,Math.PI*2); ctx.stroke();
+    ctx.restore();
+  });
+
+  // ── Collapse bar (sits below the base sphere) ──
+  const bw=64, bh=4, bx=stack.hx-bw/2, by=FLOOR+9;
+  ctx.fillStyle='#06061a'; ctx.fillRect(bx,by,bw,bh);
+  // Pulsing if critical
+  let ba=1;
+  if(cf>0.65) ba=0.55+0.45*Math.sin(G.frame*0.20);
+  ctx.globalAlpha=ba;
+  ctx.fillStyle=col; ctx.fillRect(bx,by,cf*bw,bh);
+  ctx.globalAlpha=1;
+  ctx.strokeStyle='#0e0e28'; ctx.lineWidth=0.8; ctx.strokeRect(bx,by,bw,bh);
+}
+
+function rProjs(){
+  for(const p of G.projs){
+    const col=p.isPlayer?'#44aaff':'#ff4455', n=p.trail.length;
+    p.trail.forEach((t,i)=>{
+      ctx.globalAlpha=(1-i/n)*.52;
+      ctx.beginPath(); ctx.arc(t.x,t.y,5.5-3.5*(i/n),0,Math.PI*2);
+      ctx.fillStyle=col; ctx.fill();
+    });
+    ctx.globalAlpha=1;
+    if(!p.dead){
+      ctx.save(); ctx.shadowColor=col; ctx.shadowBlur=14;
+      ctx.beginPath(); ctx.arc(p.x,p.y,6,0,Math.PI*2);
+      ctx.fillStyle='#fff'; ctx.fill(); ctx.restore();
+    }
+  }
+  ctx.globalAlpha=1;
+  for(const imp of G.impacts){
+    const t=imp.life/imp.maxLife, col=imp.isPlayer?'#88ccff':'#ff8866';
+    const g=ctx.createRadialGradient(imp.x,imp.y,0,imp.x,imp.y,R*2.2*(1-t+0.3));
+    g.addColorStop(0,col+Math.floor(t*180).toString(16).padStart(2,'0'));
+    g.addColorStop(1,'transparent');
+    ctx.fillStyle=g;
+    ctx.beginPath(); ctx.arc(imp.x,imp.y,R*2.2*(1-t+0.4),0,Math.PI*2); ctx.fill();
+  }
+}
+
+function rHUD(){
+  const f=G.frame, BW=140, BH=8;
+
+  // Player charge bar
+  const lx=18, ly=16;
+  ctx.fillStyle='#050514'; ctx.fillRect(lx,ly,BW,BH);
+  const pFr=G.player.charge/MAX_CH, pFull=G.player.charge>=MAX_CH;
+  const pp=pFull?0.5+0.48*Math.sin(f*.13):1;
+  const pG=ctx.createLinearGradient(lx,0,lx+BW,0);
+  if(pFull){pG.addColorStop(0,`rgba(70,160,255,${pp})`);pG.addColorStop(1,`rgba(150,215,255,${pp})`);}
+  else     {pG.addColorStop(0,'#183890');pG.addColorStop(1,'#2460bb');}
+  ctx.fillStyle=pG; ctx.fillRect(lx,ly,pFr*BW,BH);
+  ctx.strokeStyle='#0e0e36'; ctx.lineWidth=1; ctx.strokeRect(lx,ly,BW,BH);
+  ctx.fillStyle='#18254a'; ctx.font=`9px 'Share Tech Mono'`; ctx.textAlign='left';
+  ctx.fillText('作り',lx,ly-4);
+  if(pFull){
+    ctx.globalAlpha=0.4+0.55*Math.sin(f*.14);
+    ctx.fillStyle='#88ccff'; ctx.font=`bold 9px 'Share Tech Mono'`;
+    ctx.fillText('SPACE →',lx+BW+8,ly+7); ctx.globalAlpha=1;
+  }
+
+  // Enemy charge bar
+  const rx=W-18-BW, ry=16;
+  ctx.fillStyle='#050514'; ctx.fillRect(rx,ry,BW,BH);
+  const eFull=G.enemy.charge>=MAX_CH;
+  const eG=ctx.createLinearGradient(rx,0,rx+BW,0);
+  if(eFull){eG.addColorStop(0,'#cc1e2c');eG.addColorStop(1,'#ff5566');}
+  else     {eG.addColorStop(0,'#781420');eG.addColorStop(1,'#b01e2c');}
+  ctx.fillStyle=eG; ctx.fillRect(rx,ry,(G.enemy.charge/MAX_CH)*BW,BH);
+  ctx.strokeStyle='#0e0e36'; ctx.lineWidth=1; ctx.strokeRect(rx,ry,BW,BH);
+  ctx.fillStyle='#481218'; ctx.font=`9px 'Share Tech Mono'`; ctx.textAlign='right';
+  ctx.fillText('作り',rx+BW,ry-4);
+
+  // Bottom labels
+  ctx.font=`13px 'Noto Serif JP',serif`; ctx.textAlign='center';
+  ctx.fillStyle='#0b1a30'; ctx.fillText('自分を作る',PX,H-10);
+  ctx.fillStyle='#2e0a10'; ctx.fillText('崩し',EX,H-10);
+
+  // Side flash on fire
+  if(G.player.flash>0){const a=(G.player.flash/18)*.09;ctx.fillStyle=`rgba(36,100,255,${a})`;ctx.fillRect(0,0,W/2-15,H);}
+  if(G.enemy.flash>0) {const a=(G.enemy.flash/18)*.09; ctx.fillStyle=`rgba(240,36,52,${a})` ;ctx.fillRect(W/2+15,0,W/2-15,H);}
+
+  // Entropy ramp hint during early game
+  if(G.phase==='play'){
+    const rampT = Math.min(1, G.frame/RAMP_F);
+    if(rampT < 0.55){
+      const pct = Math.round(rampT/0.55 * 100);
+      ctx.fillStyle=`rgba(20,25,50,${0.6*(1-rampT/0.55)})`;
+      ctx.font=`8px 'Share Tech Mono'`; ctx.textAlign='center';
+      ctx.fillText(`entropy  ${pct}%`, W/2, 14);
+    }
+  }
+}
+
+// ── Countdown overlay ──────────────────────────────────────────
+function rCountdown(){
+  const t     = G.cdFrame / CD_FRAMES;
+  const sec   = Math.ceil((1-t)*3);
+  const phT   = (G.cdFrame % 62) / 62;
+
+  // Fading veil
+  const veilA = Math.max(0, 0.78*(1-t*1.15));
+  ctx.fillStyle=`rgba(3,3,11,${veilA})`; ctx.fillRect(0,0,W,H);
+
+  // Big countdown digit
+  const scale = 0.55 + 0.45*(1-phT);
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, 1-phT*1.5);
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.font=`${Math.round(90*scale)}px 'Noto Serif JP',serif`;
+  ctx.fillStyle='#162040';
+  ctx.fillText(sec, W/2, H/2-24);
+  ctx.restore();
+
+  // Instructions — visible first 2 seconds
+  if(t < 0.70){
+    const iA = Math.min(1,(0.70-t)/0.28)*0.55;
+    ctx.globalAlpha=iA;
+    ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+    ctx.fillStyle='#283868';
+    ctx.font=`11px 'Share Tech Mono'`;
+    ctx.fillText('A  /  D', W/2, H/2+40);
+    ctx.fillStyle='#1a2448'; ctx.font=`9px 'Share Tech Mono'`;
+    ctx.fillText('push the spine back to upright', W/2, H/2+58);
+    ctx.fillStyle='#111830';
+    ctx.fillText('hold good posture  ·  charge fills  ·  SPACE to disrupt opponent', W/2, H/2+76);
+    ctx.globalAlpha=1;
+  }
+
+  // 始め flash at the end
+  if(t > 0.90){
+    const gA = (t-0.90)/0.10;
+    ctx.globalAlpha=gA*0.85;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.font=`50px 'Noto Serif JP',serif`;
+    ctx.fillStyle='#1e4080';
+    ctx.fillText('始め', W/2, H/2-24);
+    ctx.globalAlpha=1;
+  }
+}
+
+function rGameOver(){
+  ctx.fillStyle='rgba(3,3,11,0.84)'; ctx.fillRect(0,0,W,H);
+  const won=G.phase==='won';
+  ctx.textAlign='center'; ctx.textBaseline='alphabetic';
+  ctx.font=`58px 'Noto Serif JP',serif`;
+  ctx.fillStyle=won?'#2266cc':'#bb1e2c';
+  ctx.globalAlpha=0.82+0.18*Math.sin(G.frame*.05);
+  ctx.fillText(won?'投げた':'崩された', W*.5, H*.5-8);
+  ctx.globalAlpha=1;
+  ctx.font=`11px 'Share Tech Mono'`; ctx.fillStyle='#282840';
+  ctx.fillText(won?'their posture collapsed':'your posture collapsed', W*.5, H*.5+28);
+  ctx.font=`9px 'Share Tech Mono'`; ctx.fillStyle='#0c0c1e';
+  ctx.fillText('or press  R', W*.5, H*.5+88);
+}
+
+// ── Main loop ──────────────────────────────────────────────────
+function loop(){
+  update();
+  rBG();
+  rStack(G.player, true);
+  rStack(G.enemy,  false);
+  rProjs();
+  rHUD();
+  if(G.phase==='countdown')              rCountdown();
+  if(G.phase==='won'||G.phase==='lost')  rGameOver();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
